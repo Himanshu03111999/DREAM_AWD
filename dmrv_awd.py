@@ -1,20 +1,13 @@
-"""DREAM dMRV Engine v7.1 - farmer-reported vs Sentinel-1 verified AWD (Sentinel-1 + Sentinel-2 + CHIRPS + ESA acquisition plan)
+"""DREAM dMRV Engine v7.2 - farmer-reported vs Sentinel-1 verified AWD (Sentinel-1 + Sentinel-2 + CHIRPS + ESA acquisition plan)
 Run:  streamlit run dmrv_awd.py   (Streamlit >= 1.52)
-v7.1 PADDY: short server-side band names (v0,h0,v1,h1...) instead of the 70-character Sentinel-1 scene ids -> JSON about 5x smaller, much faster transfer and parsing, same values;
-      3x larger pixel requests (up to 4000 px) and time-series requests (up to 400 plots); Sentinel-2 NDVI-peak / LSWI bands are only built when they are used in the verdict
-      (or when 'Also compute NDVI peak for display' is ticked) - verdicts unchanged; 32 parallel workers, shorter 429 back-off.
-v7.0 PADDY ULTRA-FAST (10k+ plots, same thresholds / same tests / same verdict rules):
-      Morton (Z-order) tiling of plots so every Earth-Engine request covers a compact area, numpy-vectorised result assembly (no per-plot pandas groupby / dict-of-dicts / per-plot sort),
-      verdict from counts, cached per-plot verdict table in the viewer, raw series stored as float32 without the unused time column.
-      Landing template: unused "SAR & lock" card removed.
-v6.9.1 audit_plot rewritten in numpy (4x faster, identical output, tested on 3000 random plots) - removes the slow tail after the download.
-v6.9 BIG-PORTFOLIO SPEED (10k+ plots): plot auditing now runs WHILE Earth-Engine chunks are still downloading (pipelined, no serial audit phase at the end),
-      Morton (Z-order) tiling so every EE request covers a compact area, larger chunks + 24 parallel requests, vectorised per-chunk parsing (numpy, no per-row dicts),
-      no pandas iterrows, no giant concat of per-plot frames. Results and thresholds are unchanged from v6.8.
-v6.8 SPEED: one Earth-Engine request per chunk (no geometry returned), compact ~10 km tiles, per-plot Sentinel-1 cache, retry on 429/quota,
-      CHIRPS as one stacked reduce and in parallel with Sentinel-1, numpy dry-day engine, lazy exports (smaller saves),
-      paddy: parallel meta+sample request, numpy drain count, faster day-merge, 16 workers; UI: cached charts/maps, paddy results in a fragment."""
-import os, io, re, json, base64, tempfile, time, hashlib, hmac, shutil, math, uuid, gzip, pickle, threading, random, datetime as dt
+v7.2  - Paddy sidebar: NDVI-peak test, LSWI flood test and 'Also compute NDVI peak for display' are back (Sentinel-2 bands are only built when used; verdicts unchanged when all are off).
+      - ONE-CLICK downloads: every export (Extract Ranges CSV / GeoJSON / Shapefile / KML and the audit exports) is built only when you click it. No 'Prepare' step, nothing kept in memory.
+      - Navigation / memory: finished job results are released from the shared store after adoption, smaller shared caches (figures, EE responses, S2, ESA plans), gc + malloc_trim after jobs,
+        2 audit threads instead of 4, 3 s progress poll, only a handful of placeholder elements per rerun (was 60-100).
+v7.1 PADDY: short server-side band names (v0,h0,v1,h1...) instead of the 70-character Sentinel-1 scene ids -> JSON about 5x smaller; 3x larger pixel requests; 32 parallel workers.
+v7.0 PADDY ULTRA-FAST: Morton (Z-order) tiling, numpy-vectorised assembly, verdict from counts, cached per-plot verdict table.
+v6.x: pipelined audit while Earth Engine downloads, per-plot Sentinel-1 cache, retry on 429/quota, numpy dry-day engine, lazy exports, cached charts/maps."""
+import os, io, re, json, base64, tempfile, time, hashlib, hmac, shutil, math, uuid, gzip, pickle, threading, random, gc, ctypes, datetime as dt
 import numpy as np, pandas as pd, geopandas as gpd, shapely
 import streamlit as st, folium, ee, altair as alt
 import streamlit.components.v1 as components
@@ -31,6 +24,11 @@ class _Pool(_TPE):
 class _Row(dict):
     """Light row object: attribute and item access, much cheaper than a pandas Series per plot."""
     __getattr__ = dict.__getitem__
+def _trim():
+    """Give freed memory back to the OS (Linux) after big jobs."""
+    gc.collect()
+    try: ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception: pass
 
 st.set_page_config(page_title="AWD dMRV Platform", page_icon="🌾", layout="wide", initial_sidebar_state="collapsed")
 HF_REPO, HF_FOLDER, DISPLAY_TZ = "himanshuguptta/geotiff-hub", "dmrv_analysis", "Asia/Kolkata"
@@ -66,7 +64,7 @@ def pick_links(allk, now, ahead):
             if l[2] <= now and l[3] >= end: break
     return out
 
-@st.cache_data(show_spinner=False, ttl=3 * 3600)
+@st.cache_data(show_spinner=False, ttl=3 * 3600, max_entries=2)
 def fetch_plan_kmls(ahead=25):
     import requests
     H, errs = {"User-Agent": "Mozilla/5.0"}, []
@@ -86,7 +84,7 @@ def fetch_plan_kmls(ahead=25):
     if not got: raise RuntimeError(f"Found {len(links)} plan link(s) but none downloaded ({'; '.join(errs[:3])}).")
     return got
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=3)
 def read_footprints(kmls, bbox):
     import xml.etree.ElementTree as ET
     from shapely.geometry import Polygon, box
@@ -240,6 +238,7 @@ header[data-testid=stHeader]{background:transparent;height:0;}
 [data-testid=stSidebar] button[kind=primary],[data-testid=stSidebar] button[kind=primaryFormSubmit]{background:linear-gradient(90deg,#1D5FD1,#0FB5A6) !important;border:none !important;color:#fff !important;font-weight:700;border-radius:10px;}
 [data-testid=stSidebar] button[kind=secondary]{background:rgba(255,255,255,.08) !important;border:1px solid rgba(255,255,255,.28) !important;color:#fff !important;border-radius:10px;}
 [data-testid=stSidebar] button p{color:#fff !important;}
+[data-testid=stSidebar] [data-testid=stTooltipIcon] *,[data-testid=stSidebar] [data-testid=stWidgetLabel] svg{color:#fff !important;fill:#fff !important;}
 [data-testid=stSidebar] [data-testid=stFileUploaderDropzone]{background:rgba(255,255,255,.08);border:1px dashed rgba(255,255,255,.4);border-radius:12px;}
 [data-testid=stSidebar] [data-testid=stFileUploader] *{color:#fff !important;} [data-testid=stSidebar] [data-testid=stFileUploader] svg{fill:#fff !important;}
 [data-testid=stSidebar] [data-testid=stFileUploader] [data-testid=stFileUploaderFile],
@@ -355,8 +354,8 @@ def safe(e):
 
 # ---- in-memory caches shared by all sessions (thread-safe, size-capped)
 _CL = threading.Lock()
-def fig_cache(key, fn, cap=40):
-    """Cache a built figure / map HTML so page switches and re-runs do not rebuild it."""
+def fig_cache(key, fn, cap=12):
+    """Cache a built figure / map HTML so page switches and re-runs do not rebuild it (small cap: figures are heavy)."""
     with _CL:
         D = STORE.setdefault("figs", {})
         if key in D: return D[key]
@@ -382,8 +381,11 @@ def load_vector(name, raw, pasted=""):
         import fiona
         fiona.drvsupport.supported_drivers["KML"] = "rw"; fiona.drvsupport.supported_drivers["LIBKML"] = "rw"
     except ImportError: pass
-    path = os.path.join(tempfile.mkdtemp(), name); open(path, "wb").write(raw)
-    gdf = (gpd.read_file("zip://" + path) if low.endswith(".zip") else gpd.read_file(path)).to_crs(4326)
+    d = tempfile.mkdtemp()
+    try:
+        path = os.path.join(d, name); open(path, "wb").write(raw)
+        gdf = (gpd.read_file("zip://" + path) if low.endswith(".zip") else gpd.read_file(path)).to_crs(4326)
+    finally: shutil.rmtree(d, ignore_errors=True)
     gdf["geometry"] = gpd.GeoSeries(shapely.force_2d(np.asarray(gdf.geometry.values)), index=gdf.index, crs=4326)
     return gdf
 
@@ -426,8 +428,9 @@ def _cached(key_parts, fn, on_progress=None):
     val = fn(); now = time.time()
     with _CL:
         STORE["cache"][key] = (now, val)
-        if len(STORE["cache"]) > 400:                                   # drop expired entries so memory does not grow
+        if len(STORE["cache"]) > 120:                                   # drop expired entries, then the oldest, so memory does not grow
             for k_ in [k_ for k_, v_ in STORE["cache"].items() if now - v_[0] > 3600]: STORE["cache"].pop(k_, None)
+            while len(STORE["cache"]) > 120: STORE["cache"].pop(next(iter(STORE["cache"])))
     return val
 
 def _info2(meta_obj, fc_obj):
@@ -481,8 +484,9 @@ def fetch_s1(feats_json, start, end, orbit, on_progress=None, on_part=None):
             with _CL:
                 for f in chunk:
                     d = grp.get(f["pid"], empty); C[kmap[f["pid"]]] = (t_, d); pairs.append((f["pid"], d))
-                if len(C) > 30000:
+                if len(C) > 20000:
                     for k_ in [k_ for k_, v_ in C.items() if t_ - v_[0] > 3600]: C.pop(k_, None)
+                    while len(C) > 20000: C.pop(next(iter(C)))
             deliver(pairs)
         _fetch_s1_raw(json.dumps([f for f, _ in miss]), start, end, orbit, on_progress, on_chunk)
     elif on_progress: on_progress(1.0)
@@ -564,7 +568,7 @@ def _fetch_chirps_raw(pts_json, start, end, on_progress=None):
     df["date"] = pd.to_datetime(df["t"], unit="ms").dt.normalize()
     return {c: d[["date", "rain"]].sort_values("date") for c, d in df.groupby("cell")}, cell_of
 
-@st.cache_data(show_spinner=False, ttl=3600)
+@st.cache_data(show_spinner=False, ttl=3600, max_entries=16)
 def fetch_s2(geom_json, start, end, cloud):
     geom = ee.Geometry(json.loads(geom_json))
     col = (ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED").filterBounds(geom).filterDate(start, end).filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", cloud)))
@@ -631,7 +635,7 @@ def build_units(g, utm, mode, id_col, incl_micro, buf, fm_col):
 
 # ============================================================ AUDIT ENGINE
 def audit_plot(ts, p, P, rain=None):
-    """Same rules as before, computed on numpy arrays (about 10-20x less pandas overhead per plot; this is what made the tail after the download slow)."""
+    """Same rules as before, computed on numpy arrays (about 10-20x less pandas overhead per plot)."""
     R = dict(status="NO_DATA", ts=ts.iloc[0:0], wet={}, aer={}, wet_date={}, ls=pd.NaT, le=pd.NaT, ev=[], extra=[], lock_hits=0, n_obs=0, aer_hits=0,
              daily=pd.DataFrame(columns=["date", "dry", "credited"]), runs=[], dry_days=0, dry_events=0)
     if pd.isna(p.anchor) or ts.empty: return R
@@ -701,24 +705,29 @@ def audit_plot(ts, p, P, rain=None):
     else: R["status"] = "VALID" if R["dry_events"] > 0 else "NO_AERATION"
     return R
 
-def make_exports(gdf, rep):
-    g = gpd.GeoDataFrame(gdf[["pid", "geometry"]].merge(rep, left_on="pid", right_on="Plot_ID").drop(columns="pid"), geometry="geometry", crs=4326)
-    for c in g.columns:
-        if c != "geometry" and pd.api.types.is_datetime64_any_dtype(g[c]): g[c] = g[c].dt.strftime("%Y-%m-%d")
-    out = {"csv": rep.to_csv(index=False).encode(), "geojson": g.to_json().encode(), "kml": None, "shp": None}; d = tempfile.mkdtemp()
-    try: g.to_file(os.path.join(d, "awd.kml"), driver="KML"); out["kml"] = open(os.path.join(d, "awd.kml"), "rb").read()
-    except Exception: pass
-    try:
-        os.makedirs(os.path.join(d, "shp")); g.to_file(os.path.join(d, "shp", "awd_audit.shp"))
-        out["shp"] = open(shutil.make_archive(os.path.join(d, "awd_shp"), "zip", os.path.join(d, "shp")), "rb").read()
-    except Exception: pass
-    return out
-
-def gj_bytes(g):
+def geo_bytes(g, fmt, stem="out"):
+    """Bytes of a GeoDataFrame as geojson / kml / shp (zip). Built only when a download is clicked."""
     g = g.copy()
     for c in g.columns:
-        if c != "geometry" and not (pd.api.types.is_numeric_dtype(g[c]) or pd.api.types.is_bool_dtype(g[c])): g[c] = g[c].astype(str)
-    return g.to_json().encode()
+        if c == "geometry": continue
+        if pd.api.types.is_datetime64_any_dtype(g[c]): g[c] = g[c].dt.strftime("%Y-%m-%d")
+        elif not (pd.api.types.is_numeric_dtype(g[c]) or pd.api.types.is_bool_dtype(g[c])): g[c] = g[c].astype(str)
+    if fmt == "geojson": return g.to_json().encode()
+    d = tempfile.mkdtemp()
+    try:
+        if fmt == "kml":
+            try:
+                import fiona; fiona.drvsupport.supported_drivers["KML"] = "rw"
+            except Exception: pass
+            p = os.path.join(d, stem + ".kml"); g.to_file(p, driver="KML"); return open(p, "rb").read()
+        os.makedirs(os.path.join(d, "shp")); g.to_file(os.path.join(d, "shp", stem + ".shp"))
+        return open(shutil.make_archive(os.path.join(d, "z"), "zip", os.path.join(d, "shp")), "rb").read()
+    finally: shutil.rmtree(d, ignore_errors=True)
+
+def gj_bytes(g): return geo_bytes(g, "geojson")
+
+def audit_gdf(gdf, rep):
+    return gpd.GeoDataFrame(gdf[["pid", "geometry"]].merge(rep, left_on="pid", right_on="Plot_ID").drop(columns="pid"), geometry="geometry", crs=4326)
 
 def ring_json(geom):
     try:
@@ -799,7 +808,7 @@ def run_pipeline(gdf, Q, prog):
                      "Dry_days_credited": R["dry_days"], "Dry_events": R["dry_events"], "Members": int(p.n_members), "Status": R["status"],
                      "Baseline_kgCH4": base, "Avoided_kgCH4": av, "Avoided_tCO2e": av * Q["gwp"] / 1000, "Net_tCO2e": av * Q["gwp"] / 1000 * (1 - Q["unc"] / 100)}))
         return outl
-    aex, afuts, pend, delivered, BATCH = _TPE(max_workers=4), [], [], set(), 64
+    aex, afuts, pend, delivered, BATCH = _TPE(max_workers=2), [], [], set(), 64
     def on_part(pairs):                                                  # called while Earth Engine is still fetching: audit starts immediately
         delivered.update(p_ for p_, _ in pairs); pend.extend(pairs)
         while len(pend) >= BATCH: afuts.append(aex.submit(audit_batch, pend[:BATCH])); del pend[:BATCH]
@@ -823,16 +832,19 @@ def run_pipeline(gdf, Q, prog):
     for i_ in range(len(recs)):
         R, row = results[i_]; res[recs[i_]["pid"]] = R; rows.append(row)
     rep = pd.DataFrame(rows); out.update(res=res, rep=rep)
-    prog(1.0, "Done")                                                    # exports are built on demand (Export tab), not here
+    prog(1.0, "Done")                                                    # exports are built on click (Export tab), not here
     return out
 
 # ============================================================ BACKGROUND JOB
-def start_job(gdf_head, Q):
-    jid = uuid.uuid4().hex[:8]; job = dict(id=jid, status="running", frac=0.0, text="Starting", t0=time.time(), err=None, result=None); now = time.time()
+def _purge_jobs():
+    now = time.time()
     for k in list(STORE["jobs"]):
         j = STORE["jobs"][k]
-        if j["status"] != "running" and now - j["t0"] > 1800: STORE["jobs"].pop(k, None)
-    STORE["jobs"][jid] = job
+        if j["status"] != "running" and now - j["t0"] > 600: STORE["jobs"].pop(k, None)
+
+def start_job(gdf_head, Q):
+    jid = uuid.uuid4().hex[:8]; job = dict(id=jid, status="running", frac=0.0, text="Starting", t0=time.time(), err=None, result=None)
+    _purge_jobs(); STORE["jobs"][jid] = job
     def prog(f, text=""):
         if job.get("cancel"): raise RuntimeError("cancelled")
         job["frac"] = max(0.0, min(1.0, f)); job["text"] = text
@@ -843,10 +855,11 @@ def start_job(gdf_head, Q):
             if not job.get("cancel"): job["result"] = res; job["status"] = "done"
         except Exception as e:
             if not job.get("cancel"): job["err"] = f"{type(e).__name__}: {e}"; job["status"] = "error"
+        finally: _trim()
     threading.Thread(target=work, daemon=True, name=f"dmrv-{jid}").start()
     return jid
 
-@st.fragment(run_every=2)
+@st.fragment(run_every=3)
 def job_bar(jid):
     j = STORE["jobs"].get(jid)
     if not j: return
@@ -888,9 +901,9 @@ def save_analysis(pipe, B, name, project):
     has = bool(pipe) and "rep" in pipe; has_p = bool(B)
     if not (has or has_p): raise RuntimeError("Nothing to save yet.")
     aid = dt.datetime.utcnow().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:4]
-    bundle = {k: v for k, v in (pipe if has else {}).items() if k not in ("sp", "exp")}      # exports are rebuilt on demand: smaller, faster saves
-    if has_p: bundle["paddy"] = B
-    blob = gzip.compress(pickle.dumps(bundle, protocol=4), compresslevel=3)
+    bundle = {k: v for k, v in (pipe if has else {}).items() if k not in ("sp", "exp")}
+    if has_p: bundle["paddy"] = {s: {k: v for k, v in b.items() if k != "_vt"} for s, b in B.items()}      # cached verdict table is rebuilt on demand: smaller save
+    blob = gzip.compress(pickle.dumps(bundle, protocol=4), compresslevel=3); del bundle
     meta = dict(id=aid, name=name, project=project, created=pd.Timestamp.now(tz="UTC").isoformat(), size_kb=round(len(blob) / 1024), sig=_sign(blob), has_awd=has, has_paddy=has_p)
     if has:
         rep, Qs = pipe["rep"], pipe["Q"]; stat = dict(zip(rep.Plot_ID, rep.Status))
@@ -911,7 +924,7 @@ def save_analysis(pipe, B, name, project):
     _hf_api().create_commit(repo_id=HF_REPO, repo_type="dataset", operations=ops, commit_message=f"Save dMRV analysis {aid}")
     list_saved.clear(); return aid
 
-@st.cache_data(show_spinner=False, ttl=600)
+@st.cache_data(show_spinner=False, ttl=600, max_entries=2)
 def list_saved(_v=0):
     from huggingface_hub import hf_hub_download
     try: folders = [e.path for e in _hf_api().list_repo_tree(HF_REPO, path_in_repo=HF_FOLDER, repo_type="dataset") if e.__class__.__name__ == "RepoFolder"]
@@ -978,7 +991,7 @@ def saved_workspace():
                 for b_ in pad.values(): b_["sig"] = None
                 st.session_state["BS"] = pad
             else: st.session_state.pop("BS", None)
-            st.rerun()
+            _trim(); st.rerun()
     elif del_id is not None:
         try:
             with status.container(), st.spinner("Deleting…"): delete_saved(del_id)
@@ -989,6 +1002,12 @@ def saved_workspace():
 def kpi_row(items):
     for col, (ic, bg, v, l) in zip(st.columns(len(items)), items):
         col.markdown(f'<div class="kpi"><div class="ic" style="background:{bg}">{ic}</div><div><div class="v">{v}</div><div class="l">{l}</div></div></div>', unsafe_allow_html=True)
+
+def dl_btn(col, label, data_fn, fname, mime, key):
+    """One-click download. data_fn runs only when the button is clicked (deferred): nothing is built or kept in memory before that.
+    Falls back to building the bytes up front on a Streamlit without deferred downloads."""
+    try: return col.download_button(label, data_fn, fname, mime, key=key, on_click="ignore", use_container_width=True)
+    except Exception: return col.download_button(label, data_fn(), fname, mime, key=key, use_container_width=True)
 
 def show_plot(fig_or_fn, height, name, ck=None):
     """ck = cache key: the built figure is reused on page switches and re-runs instead of being rebuilt."""
@@ -1013,7 +1032,7 @@ def preview_map(pv):
         folium.GeoJson(pv.iloc[:300][["pid", "geometry"]], name="Plots", style_function=lambda f: {"color": "#22C55E", "weight": 2, "fillOpacity": .12}, tooltip=folium.GeoJsonTooltip(["pid"])).add_to(m)
         x0, y0, x1, y1 = pv.total_bounds; m.fit_bounds([[y0, x0], [y1, x1]]); folium.LayerControl().add_to(m)
         return m._repr_html_()
-    components.html(fig_cache(("pvmap", sig), build, 20), height=470)
+    components.html(fig_cache(("pvmap", sig), build, 6), height=470)
     if len(pv) > 300: st.caption(f"Map shows the first 300 of {len(pv):,} plots.")
 
 def satellite_page(spg, lat0, lon0):
@@ -1047,24 +1066,24 @@ def satellite_page(spg, lat0, lon0):
                        tooltip=folium.GeoJsonTooltip(["pid", "passes"], aliases=["Plot", "Passes"], sticky=True)).add_to(m)
         x0, y0, x1, y1 = sc.total_bounds; m.fit_bounds([[y0, x0], [y1, x1]])
         folium.LayerControl().add_to(m); return m._repr_html_()
-    components.html(fig_cache(("satmap", SP.get("_k", sig), sig), build, 10), height=480)
+    components.html(fig_cache(("satmap", SP.get("_k", sig), sig), build, 4), height=480)
     st.caption("Hover a footprint for its pass details, or a plot for all its coming passes (plot's local time). Plans: " + ", ".join(n.rsplit(".", 1)[0] for n in SP["kmls"]))
-    st.download_button(f"⬇ All passes next {ahead} days (CSV)", tbl.to_csv(index=False), f"S1_passes_next_{ahead}_days.csv", "text/csv")
+    dl_btn(st, f"⬇ All passes next {ahead} days (CSV)", lambda: tbl.to_csv(index=False).encode(), f"S1_passes_next_{ahead}_days.csv", "text/csv", "dl_sp_csv")
 
-# ============================================================ EXTRACT RANGES
+# ============================================================ EXTRACT RANGES (one-click downloads)
+def _rg_bytes(RG, order, geom, fmt):
+    """Built only when the download button is clicked. RG / order / geom are captured values (no session state needed)."""
+    if fmt == "csv": return RG[order + TAIL].to_csv(index=False).encode()
+    gg = gpd.GeoDataFrame(RG[order + [c for c in TAIL if c != "Ranges"]].reset_index(drop=True), geometry=geom, crs=4326)
+    return geo_bytes(gg, fmt, "ranges")
 
-def ranges_exports():
-    sig_o = (st.session_state["rg_sig"], tuple(st.session_state["rg_order"])); cols = st.columns(4)
-    cols[0].download_button("⬇ CSV", _rg_csv(), "DREAM_extract_ranges.csv", "text/csv", use_container_width=True, key="rg_dl_csv")
-    for col, (lab, fmt, fn, mime) in zip(cols[1:], [("GeoJSON", "geojson", "DREAM_extract_ranges.geojson", "application/geo+json"), ("Shapefile (zip)", "shp", "DREAM_extract_ranges_shp.zip", "application/zip"),
-                                                    ("KML", "kml", "DREAM_extract_ranges.kml", "application/vnd.google-earth.kml+xml")]):
-        k = f"rg_prep_{fmt}"
-        if st.session_state.get(k + "_sig") == sig_o: col.download_button(f"⬇ {lab}", st.session_state[k], fn, mime, use_container_width=True, key=f"rg_dl_{fmt}")
-        elif col.button(f"⚙ Prepare {lab}", use_container_width=True, key=f"rg_pb_{fmt}"):
-            try:
-                with st.spinner(f"Building {lab}…"): st.session_state[k] = _rg_geo(fmt); st.session_state[k + "_sig"] = sig_o
-                st.rerun(scope="fragment")
-            except Exception as e: st.error(f"{lab} failed: {safe(e)}")
+def ranges_exports(RG, order, geom):
+    order = list(order)
+    for col, (lab, fmt, fn, mime) in zip(st.columns(4), [("CSV", "csv", "DREAM_extract_ranges.csv", "text/csv"), ("GeoJSON", "geojson", "DREAM_extract_ranges.geojson", "application/geo+json"),
+                                                         ("Shapefile (zip)", "shp", "DREAM_extract_ranges_shp.zip", "application/zip"),
+                                                         ("KML", "kml", "DREAM_extract_ranges.kml", "application/vnd.google-earth.kml+xml")]):
+        dl_btn(col, f"⬇ {lab}", lambda f=fmt: _rg_bytes(RG, order, geom, f), fn, mime, f"rg_dl_{fmt}")
+
 @st.fragment
 def ranges_editor():
     RG = st.session_state["rg_full"]
@@ -1094,24 +1113,8 @@ def ranges_editor():
     view = RG[order + TAIL].head(10).copy()
     view["Ranges"] = view["Ranges"].str.slice(0, 40) + "…"
     st.dataframe(view, use_container_width=True, on_select="rerun", selection_mode="multi-column", key="rg_tbl")
-    st.caption(f"Preview: first 10 of {len(RG):,} rows · {len(order)} movable columns · {', '.join(TAIL)} stay last · exports use every row and your column edits.")
-    ranges_exports()
-def _rg_view(): return st.session_state["rg_full"][st.session_state["rg_order"] + TAIL]
-def _rg_csv(): return _rg_view().to_csv(index=False).encode()
-def _rg_geo(fmt):
-    gg = gpd.GeoDataFrame(_rg_view().drop(columns=["Ranges"]).reset_index(drop=True), geometry=st.session_state["rg_geom"], crs=4326)
-    for c in gg.columns:
-        if c != "geometry" and not (pd.api.types.is_numeric_dtype(gg[c]) or pd.api.types.is_bool_dtype(gg[c])): gg[c] = gg[c].astype(str)
-    if fmt == "geojson": return gg.to_json().encode()
-    d = tempfile.mkdtemp()
-    if fmt == "kml":
-        try:
-            import fiona; fiona.drvsupport.supported_drivers["KML"] = "rw"
-        except Exception: pass
-        gg.to_file(os.path.join(d, "r.kml"), driver="KML"); return open(os.path.join(d, "r.kml"), "rb").read()
-    os.makedirs(os.path.join(d, "shp")); gg.to_file(os.path.join(d, "shp", "ranges.shp"))
-    return open(shutil.make_archive(os.path.join(d, "rg_shp"), "zip", os.path.join(d, "shp")), "rb").read()
-
+    st.caption(f"Preview: first 10 of {len(RG):,} rows · {len(order)} movable columns · {', '.join(TAIL)} stay last · one click downloads every row with your column edits.")
+    ranges_exports(RG, order, st.session_state["rg_geom"])
 
 def ranges_section(g_src):
     st.markdown("##### 📏 Extract Ranges")
@@ -1151,8 +1154,7 @@ def with_retry(fn, tries=6):
 def _pdy_fc(feats): return ee.FeatureCollection([ee.Feature(ee.Geometry(f["geom"]), {"pid": f["pid"]}) for f in feats])
 
 def _pdy_short_names(col):
-    """Server-side short band names v0,h0,v1,h1,... (one pair per scene, in collection order) instead of the 70-character scene ids:
-    the JSON that comes back is several times smaller, so transfer and parsing are much faster. Values are identical."""
+    """Server-side short band names v0,h0,v1,h1,... (one pair per scene, in collection order) instead of the 70-character scene ids: much smaller JSON, identical values."""
     n_ = col.size()
     return ee.List.sequence(0, n_.subtract(1)).map(lambda i: ee.List([ee.String("v").cat(ee.Number(i).int().format()), ee.String("h").cat(ee.Number(i).int().format())])).flatten()
 
@@ -1176,11 +1178,6 @@ def pdy_series(feats, rngs, orbit):
     return pd.DataFrame({"pid": np.concatenate(P_), "VV": np.concatenate(V_), "VH": np.concatenate(H_),
                          "date": pd.to_datetime(np.concatenate(T_), unit="ms").normalize().to_numpy()})
 
-def pdy_ndvi_col(geom, start, end, cs_min):
-    csp = ee.ImageCollection("GOOGLE/CLOUD_SCORE_PLUS/V1/S2_HARMONIZED")
-    return (ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED").filterBounds(geom).filterDate(start, end).linkCollection(csp, ["cs_cdf"])
-            .map(lambda im: im.normalizedDifference(["B8", "B4"]).rename("NDVI").toFloat().updateMask(im.select("cs_cdf").gte(cs_min)).copyProperties(im, ["system:time_start"])))
-
 # ---- Sentinel-2 per-pixel test bands (built only when used in the verdict or when 'compute NDVI peak for display' is ticked)
 def _days(im): return ee.Image.constant(ee.Number(im.get("system:time_start")).divide(86400000)).toFloat().rename("t")
 
@@ -1203,7 +1200,12 @@ def pdy_s2_bands(region, s, P):
 
 def pdy_need_s2(P): return bool(P.get("use_ndvi") or P.get("use_lswi") or P.get("s2_info"))
 
-@st.cache_data(show_spinner=False, ttl=3600)
+def pdy_ndvi_col(geom, start, end, cs_min):
+    csp = ee.ImageCollection("GOOGLE/CLOUD_SCORE_PLUS/V1/S2_HARMONIZED")
+    return (ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED").filterBounds(geom).filterDate(start, end).linkCollection(csp, ["cs_cdf"])
+            .map(lambda im: im.normalizedDifference(["B8", "B4"]).rename("NDVI").toFloat().updateMask(im.select("cs_cdf").gte(cs_min)).copyProperties(im, ["system:time_start"])))
+
+@st.cache_data(show_spinner=False, ttl=3600, max_entries=16)
 def pdy_ndvi(geom_json, start, end, cs_min):
     geom = ee.Geometry(json.loads(geom_json))
     rows = pdy_ndvi_col(geom, start, end, cs_min).map(lambda im: ee.Feature(None, {"NDVI": im.select("NDVI").reduceRegion(ee.Reducer.mean(), geom, 10, maxPixels=1e9, bestEffort=True).get("NDVI"),
@@ -1219,19 +1221,12 @@ def _med3(a):
     return o
 
 def _drain_arr(vv, vh, P):
-    """Drain count on date-sorted VV / VH arrays (same rule as before, no DataFrame needed)."""
+    """Drain count on date-sorted VV / VH arrays."""
     vv, vh = _med3(np.asarray(vv, float)), _med3(np.asarray(vh, float))
     fl = vv[:int(vh.argmax()) + 1] <= P["flood_db"]
     if not fl.any(): return 0
     seg = fl[int(fl.argmax()):]
     return int(((~seg[:-1]) & seg[1:]).sum())
-
-def pdy_drain(d, P):
-    d = d.sort_values("date"); return _drain_arr(d["VV"].to_numpy(float), d["VH"].to_numpy(float), P)
-
-def pdy_status(pct, n, P):
-    if n < P["min_obs"] or pct is None or pd.isna(pct): return "No data"
-    return "Paddy" if pct >= P["paddy_pct"] else "Weak" if pct >= P["weak_pct"] else "Not paddy"
 
 def pdy_verdict_c(nm, n, p, w, usable, pct=0.6):
     """Verdict from season counts: n seasons, p paddy, w weak, usable (not 'No data')."""
@@ -1242,11 +1237,6 @@ def pdy_verdict_c(nm, n, p, w, usable, pct=0.6):
     if p >= 1: return "Needs review", f"Some {nm} paddy, not enough seasons ({p} of {n})", p
     if usable < need: return "Needs review", f"Too little {nm} data ({usable} of {n} seasons usable)", p
     return "Not eligible", f"No {nm} paddy seen", p
-
-def pdy_verdict(g, pct=0.6):
-    n = len(g)
-    if n == 0: return pdy_verdict_c("", 0, 0, 0, 0, pct)
-    return pdy_verdict_c(g["season"].iloc[0], n, int((g["status"] == "Paddy").sum()), int((g["status"] == "Weak").sum()), int((g["status"] != "No data").sum()), pct)
 
 def pdy_slots(P):
     out = []
@@ -1283,7 +1273,6 @@ def pdy_sample(feats, SL, rngs, orbit, scale, P):
 
 def pdy_pixel_test(vv, vh, t, t0, P, s2=None):
     """Pixel tests, vectorised. vv, vh: (pixels, scenes) in dB; t: day numbers. s2: Sentinel-2 arrays lw / np / nt / nc (np = NDVI peak)."""
-    import warnings
     N, T = vv.shape; nan = np.full(N, np.nan); s2 = s2 or {}
     if T == 0 or N == 0: return {k: nan for k in ("flood", "growth", "timing", "harvest", "ndvi", "paddy", "rise", "ndvi_pk")}
     ar, ok = np.arange(N), ~np.isnan(vh)
@@ -1310,7 +1299,6 @@ def pdy_pixel_test(vv, vh, t, t0, P, s2=None):
                 ndvi_pk=f(s2["np"]) if have_np else nan)
 
 def pdy_score(df, idx, tms, SL, P):
-    import warnings
     pid = df["pid"].to_numpy()
     uniq, inv = np.unique(pd.to_datetime(tms, unit="ms").normalize().to_numpy(), return_inverse=True)
     vv = df.reindex(columns=[f"v{k}" for k in range(len(idx))]).to_numpy(float) / 100
@@ -1350,7 +1338,7 @@ def pdy_sample_scores(feats, SL, rngs, orbit, P, scale, depth=0):
     return pdy_score(got[0], got[1], got[2], SL, P)
 
 def pdy_chunks(fsort, shapes, scale, budget, solo=None):
-    """Pack plots into requests of about `budget` pixels. A plot bigger than `solo` (the original per-request budget) is sampled alone at a coarser scale, exactly as before."""
+    """Pack plots into requests of about `budget` pixels. A plot bigger than `solo` is sampled alone at a coarser scale."""
     solo = solo or budget
     out, cur, n = [], [], 0.0
     for f in fsort:
@@ -1388,14 +1376,18 @@ def pdy_run(pv, orbit, P, SL, prog):
     tot_days = sum(max((s["end"] - s["start"]).days, 1) for s in SL)
     nsc = max(tot_days // (6 if orbit == "BOTH" else 12), 1)
     nbands = 2 * nsc + (len(SL) * (3 + (1 if P.get("use_lswi") else 0)) if pdy_need_s2(P) else 0)
-    budget = int(min(4000, max(base, 1000000 // max(nbands, 1))))
+    budget = int(min(1500, max(600, 400000 // max(nbands, 1))))
     tsz = int(max(100, min(400, 200000 // (2 * nsc))))
     chunks = pdy_chunks(fsort, shapes, int(P.get("scale", 10)), budget, base)
     tasks = [("px", c, sc) for c, sc in chunks] + [("ts", fsort[i:i + tsz], 0) for i in range(0, len(fsort), tsz)]
+    big = len(feats) > 3000
     def work(t):
         kind, c, sc = t; ck = hashlib.md5(json.dumps(c).encode()).hexdigest()
-        if kind == "ts": return kind, _cached(("pdy_ts2", ck, rngs, orbit), lambda: with_retry(lambda: pdy_series(c, rngs, orbit)))
-        return kind, _cached(("pdy_samp2", ck, SLk, orbit, Pk, sc), lambda: pdy_sample_scores(c, SL, rngs, orbit, P, sc))
+        if kind == "ts":
+            fn = lambda: with_retry(lambda: pdy_series(c, rngs, orbit))
+            return kind, (fn() if big else _cached(("pdy_ts2", ck, rngs, orbit), fn))
+        fn = lambda: pdy_sample_scores(c, SL, rngs, orbit, P, sc)
+        return kind, (fn() if big else _cached(("pdy_samp2", ck, SLk, orbit, Pk, sc), fn))
     pxs, tss = {s["label"]: [] for s in SL}, []; prog(0.03, "Paddy check · starting")
     with _Pool(max_workers=int(P["workers"])) as ex:
         for i, fut in enumerate(as_completed([ex.submit(work, t) for t in tasks]), 1):
@@ -1407,7 +1399,7 @@ def pdy_run(pv, orbit, P, SL, prog):
     prog(0.94, "Paddy check · scoring plots")
     # ---- vectorised assembly (no per-plot pandas groupby, no dict of dicts)
     ts_all = pd.concat(tss, ignore_index=True) if tss else _pdy_empty_ts()
-    ts_all = ts_all[["pid", "VV", "VH", "date"]]
+    tss.clear()
     if len(ts_all) > 1:                                                  # rows are built plot by plot and in date order; verify, sort only if that ever fails
         pp_ = ts_all["pid"].to_numpy(); chg = pp_[1:] != pp_[:-1]
         dd_ = ts_all["date"].to_numpy("datetime64[ns]")
@@ -1439,7 +1431,7 @@ def pdy_run(pv, orbit, P, SL, prog):
                      rise_db=f("rise", 1), ndvi_peak=f("ndvi_pk", 1), drain=dr, n=n_arr)
         sub[["VV", "VH"]] = sub[["VV", "VH"]].astype("float32")          # compact copy for the viewer (verdict / drain already computed in float64)
         raw[lb] = sub
-    del ts_all, dates_all
+    del ts_all, dates_all; pxs.clear()
     flat = lambda k: np.column_stack([A[l][k] for l in labels]).ravel()       # (plots, seasons) in C order = plot-major, like the original loop
     res = pd.DataFrame(dict(plot=np.repeat(np.array(order_ids, dtype=object), nS), slot=np.tile(np.array(labels, dtype=object), nP), year=np.tile([s["year"] for s in SL], nP),
                             season=np.tile(np.array([s["season"] for s in SL], dtype=object), nP), order=np.tile([s["order"] for s in SL], nP), status=flat("status").astype(object),
@@ -1452,7 +1444,7 @@ def pdy_run(pv, orbit, P, SL, prog):
     return dict(res=res, ver=ver, raw=raw, SL=SL, P=dict(P), bad=bad, shapes=shapes, orbit=orbit)
 
 def start_pjob(pv, orbit, P, SL, sig):
-    jid = uuid.uuid4().hex[:8]; job = dict(id=jid, status="running", frac=0.0, text="Paddy check · starting", t0=time.time(), err=None, result=None); STORE["jobs"][jid] = job
+    jid = uuid.uuid4().hex[:8]; job = dict(id=jid, status="running", frac=0.0, text="Paddy check · starting", t0=time.time(), err=None, result=None); _purge_jobs(); STORE["jobs"][jid] = job
     def prog(f, text=""):
         if job.get("cancel"): raise RuntimeError("cancelled")
         job["frac"] = max(0.0, min(1.0, f)); job["text"] = text
@@ -1462,6 +1454,7 @@ def start_pjob(pv, orbit, P, SL, sig):
             if not job.get("cancel"): job["result"] = r; job["status"] = "done"
         except Exception as e:
             if not job.get("cancel"): job["err"] = f"{type(e).__name__}: {e}"; job["status"] = "error"
+        finally: _trim()
     threading.Thread(target=work, daemon=True, name=f"pdy-{jid}").start()
     return jid
 
@@ -1476,8 +1469,6 @@ def pdy_show(B):
     cnt = ver.verdict.value_counts().reindex(["Eligible", "Needs review", "Not eligible"]).fillna(0).astype(int)
     kpi_row([("✅", "#E8F7E3", cnt["Eligible"], "Eligible"), ("🔎", "#FFF1D6", cnt["Needs review"], "Needs review"), ("⛔", "#FDE5E5", cnt["Not eligible"], "Not eligible"),
              ("🌾", "#E3F0FF", f"{int((res.status == 'Paddy').sum())} / {len(res)}", "Paddy plot-seasons")]); st.write("")
-    on = [n for n, k in (("LSWI flood", "use_lswi"), ("NDVI peak", "use_ndvi")) if P.get(k)]
-    st.caption("Sentinel-2 tests used in the verdict: " + (", ".join(on) if on else ("none (NDVI peak is shown for information only)" if P.get("s2_info", True) else "none (fast mode: NDVI peak not computed)")))
     plots = ver["plot"].tolist(); PG = 50; npg = max(1, -(-len(plots) // PG))
     kpg = f"pdy_pg_{sf_}"; st.session_state[kpg] = min(max(int(st.session_state.get(kpg, 1)), 1), npg)
     with st.container(key="pcard_hm"):
@@ -1490,29 +1481,31 @@ def pdy_show(B):
         pick = alt.selection_point(name="pick", fields=["plot", "slot"])
         rect = alt.Chart(rc).mark_rect(stroke="white").encode(x=alt.X("slot:N", sort=order, title=None, axis=alt.Axis(labelAngle=-45)), y=alt.Y("plot:N", sort=chunk, title=None),
             color=alt.Color("status:N", scale=cscale, legend=None), tooltip=["plot", "slot", "status", alt.Tooltip("share:Q", format=".0f", title="paddy %"), alt.Tooltip("flood_pct:Q", format=".0f"),
-            alt.Tooltip("growth_pct:Q", format=".0f"), alt.Tooltip("timing_pct:Q", format=".0f"), alt.Tooltip("harvest_pct:Q", format=".0f"), alt.Tooltip("ndvi_pct:Q", format=".0f", title="NDVI peak ok %"),
-            alt.Tooltip("rise_db:Q", format=".1f", title="VH rise dB"), "drain", "n"]).add_params(pick)
+            alt.Tooltip("growth_pct:Q", format=".0f"), alt.Tooltip("timing_pct:Q", format=".0f"), alt.Tooltip("harvest_pct:Q", format=".0f"),
+            alt.Tooltip("rise_db:Q", format=".1f", title="VH rise dB"), alt.Tooltip("ndvi_peak:Q", format=".2f", title="NDVI peak"), "drain", "n"]).add_params(pick)
         txt = alt.Chart(rc).mark_text(fontSize=11).encode(x=alt.X("slot:N", sort=order), y=alt.Y("plot:N", sort=chunk), text=alt.Text("share:Q", format=".0f"))
         ev = st.altair_chart(alt.layer(rect, txt).properties(height=max(200, 20 * len(chunk))), use_container_width=True, on_select="rerun", key=f"pdy_hm_{sf_}")
     try:
         c = ev.selection.get("pick") or []
         if c and c[0] != st.session_state.get("pdy_last_" + sf_): st.session_state.update({"pdy_last_" + sf_: c[0], "pdy_plot_" + sf_: c[0]["plot"], "pdy_slot_" + sf_: c[0]["slot"]})
     except Exception: pass
-    vt = B.get("_vt")                                                    # per-plot table built once (vectorised), not on every click
+    vt = B.get("_vt")
     if vt is None:
         rr = pd.DataFrame({"plot": res["plot"].to_numpy(), "_p": (res["status"] == "Paddy").to_numpy(), "_w": (res["status"] == "Weak").to_numpy(),
                            "_u": (res["status"] != "No data").to_numpy(), "share": res["share"].to_numpy()})
         ag = rr.groupby("plot", sort=False).agg(paddy_seasons=("_p", "sum"), weak_seasons=("_w", "sum"), usable_seasons=("_u", "sum"), best_share_pct=("share", "max")).round(0).reset_index()
         vt = ver.merge(ag, on="plot"); B["_vt"] = vt
     st.markdown("##### 📋 Verdict per plot"); st.dataframe(vt, use_container_width=True)
-    st.download_button("⬇ Verdict CSV", vt.to_csv(index=False), "DREAM_paddy_verdict.csv", "text/csv")
+    dl_btn(st, "⬇ Verdict CSV", lambda: vt.to_csv(index=False).encode(), "DREAM_paddy_verdict.csv", "text/csv", "dl_pdy_verdict")
     st.markdown("##### 📈 Season graphs"); a, b = st.columns(2)
     sel_ = a.selectbox("Plot", ver["plot"].tolist(), key="pdy_plot_" + sf_); slot = b.selectbox("Season", order, key="pdy_slot_" + sf_)
-    row = res[(res["plot"] == sel_) & (res["slot"] == slot)].iloc[0]; S = slot_by[slot]; fmt = lambda v, u="%": "—" if pd.isna(v) else f"{v:.0f}{u}"; m = st.columns(6)
+    row = res[(res["plot"] == sel_) & (res["slot"] == slot)].iloc[0]; S = slot_by[slot]; fmt = lambda v, u="%": "—" if pd.isna(v) else f"{v:.0f}{u}"
+    have_nd = not pd.isna(row["ndvi_peak"]); m = st.columns(6 if have_nd else 5)
     m[0].metric("Paddy pixels", fmt(row["share"]), row["status"]); m[1].metric("Flood", fmt(row["flood_pct"]))
     m[2].metric("Growth", fmt(row["growth_pct"]), None if pd.isna(row["rise_db"]) else f"avg rise {row['rise_db']:.1f} dB", delta_color="off")
     m[3].metric("Timing", fmt(row["timing_pct"])); m[4].metric("Harvest drop", fmt(row["harvest_pct"]))
-    m[5].metric("NDVI peak", fmt(row["ndvi_pct"]), None if pd.isna(row["ndvi_peak"]) else f"avg peak {row['ndvi_peak']:.2f}", delta_color="off"); st.write("")
+    if have_nd: m[5].metric("NDVI peak (avg)", f"{row['ndvi_peak']:.2f}", None if pd.isna(row["ndvi_pct"]) else f"{row['ndvi_pct']:.0f}% pass", delta_color="off")
+    st.write("")
     with st.container(key="pcard_s1"):
         d = raw[slot]; d = d[d["pid"] == sel_].sort_values("date").copy()
         if d.empty: st.warning("No Sentinel-1 passes for this plot and season.")
@@ -1527,15 +1520,6 @@ def pdy_show(B):
             pkc = alt.Chart(pd.concat(pts)).mark_point(shape="diamond", size=220, filled=True).encode(x="date:T", y="VH:Q", color=alt.Color("kind:N", scale=alt.Scale(range=["#F59E0B", "#7C3AED"]), legend=None), tooltip=["kind", "date:T", "VH:Q"])
             st.altair_chart((win + ln + thr + pkc).properties(height=300, title=f"{sel_} · {slot} · plot-average backscatter"), use_container_width=True)
             st.caption(f"Blue band = flood/trough search window (first {P['flood_days']} d) · red line = flood threshold ({P['flood_db']} dB VV) · purple ◆ trough · orange ◆ peak. Paddy: VV dips, VH bottoms out, climbs {P['rise']}+ dB to a peak {P['min_days']}-{P['max_days']} d later, then falls.")
-    with st.container(key="pcard_nd"):
-        try:
-            with st.spinner("Loading Sentinel-2 NDVI…"): nd = pdy_ndvi(json.dumps(mapping(B["shapes"][sel_])), str(S["start"].date()), str(S["end"].date()), P["cs_min"]).sort_values("date")
-        except Exception as e: print(e, flush=True); nd = pd.DataFrame()
-        if nd.empty: st.caption("No clear Sentinel-2 scenes for this plot and season.")
-        else:
-            nl = alt.Chart(nd).mark_line(point=True, color="#16A34A").encode(x=alt.X("date:T", title=None), y=alt.Y("NDVI:Q", scale=alt.Scale(domain=[0, 1])))
-            nr = alt.Chart(pd.DataFrame({"y": [P["ndvi_min"]]})).mark_rule(strokeDash=[5, 4], color="#E5484D").encode(y="y:Q")
-            st.altair_chart((nl + nr).properties(height=240, title="Sentinel-2 NDVI (clear scenes only; red line = NDVI peak threshold)"), use_container_width=True)
     with st.container(key="pcard_tl"):
         st.markdown("##### 🕒 Plot timeline · all seasons")
         allts = pd.concat([raw[l] for l in order if len(raw[l])], ignore_index=True) if any(len(raw[l]) for l in order) else pd.DataFrame(); allts = allts[allts["pid"] == sel_] if len(allts) else allts
@@ -1562,7 +1546,8 @@ def paddy_page(g_all, Qv, P):
     Pm = dict(P, season=season); SL = pdy_slots(Pm)
     if not SL: st.warning("No season falls inside the chosen years. Change 'Up to year' / 'Years of history' in the side panel."); return
     go_ = c3.button("▶ Run paddy check", type="primary", use_container_width=True, key="pdy_go", disabled=running)
-    c4.caption(f"Orbit **{Qv['orbit']}** · {len(SL)} {season} seasons, {SL[0]['label']} → {SL[-1]['label']} · last {P['years']} year(s) up to {P['end_year']}")
+    s2tag = " · ".join(x for x, on in (("NDVI peak in verdict", P.get("use_ndvi")), ("LSWI flood test", P.get("use_lswi")), ("NDVI peak shown", P.get("s2_info") and not P.get("use_ndvi"))) if on)
+    c4.caption(f"Orbit **{Qv['orbit']}** · {len(SL)} {season} seasons, {SL[0]['label']} → {SL[-1]['label']} · last {P['years']} year(s) up to {P['end_year']}" + (f" · 🌿 {s2tag}" if s2tag else ""))
     pv = preview_gdf(g_all, Qv["c_id"], n); sig = hashlib.md5(repr((list(pv.pid), Qv["orbit"], Pm)).encode()).hexdigest()
     if go_ and not running:
         st.session_state["pjob"] = start_pjob(pv, Qv["orbit"], Pm, SL, sig); job_bar(st.session_state["pjob"]); running = True
@@ -1621,7 +1606,7 @@ if not client and upl is None and not paste.strip() and st.session_state.get("g_
     for k_ in ("pipe", "pipe_name", "BS", "B", "g_all", "g_sig", "dr_sig", "dr_default", "rg_sig", "rg_full", "rg_geom", "rg_order", "rg_cur", "rg_tbl",
                "sel", "ids", "s2", "sp", "job", "pjob", "adopted", "pjob_adopted", "job_seen", "pjob_seen", "last_click"):
         st.session_state.pop(k_, None)
-    st.rerun()
+    _trim(); st.rerun()
 gdf_all, _sig, cols = None, None, []
 if upl is not None or paste.strip():
     _sig = (upl.name, upl.size) if upl is not None else ("paste", hashlib.md5(paste.encode()).hexdigest())
@@ -1688,12 +1673,11 @@ with st.sidebar:
                       min_days=N("Peak at least N days after trough", 10, 90, 30), max_days=N("Peak at most N days after trough", 60, 200, 130),
                       drop=N("Harvest: VH fall at end (dB)", 0.5, 10.0, 2.0, 0.5), min_obs=N("Min S1 passes per season", 3, 30, 8))
         with st.expander("🛰 Sentinel-2 (clear images only)"):
-            PP["cs_min"] = N("Cloud Score+ clear threshold", 0.3, 0.9, 0.6, 0.05, "Higher = stricter. 0.5-0.65 is typical.")
-            PP["use_ndvi"] = st.checkbox("Use NDVI peak test", False, key="pp_un", help="Also require an NDVI peak at the right time after the radar trough. Neutral if fewer than 3 clear scenes.")
-            PP["ndvi_min"] = N("NDVI peak ≥", 0.3, 0.95, 0.55, 0.05)
-            PP["use_lswi"] = st.checkbox("Use LSWI flood test", False, key="pp_ul", help="Optical flood check (LSWI + 0.05 ≥ NDVI) combined with the radar flood test. Neutral if no clear early scene.")
-            PP["s2_info"] = st.checkbox("Also compute NDVI peak for display (slower)", False, key="pp_si", help="Off = fastest. The verdict never depends on it unless 'Use NDVI peak test' or 'Use LSWI flood test' is on (those compute Sentinel-2 automatically). Tick this only if you want the NDVI-peak figures in the heatmap tooltip and metric.")
-        PP.update(scale=10, ks=ks, ke=ke, rs=rs, re=re_, years=int(yrs), end_year=int(eyr), paddy_pct=40, weak_pct=20, workers=32, elig_pct=int(elig))
+            use_ndvi = st.checkbox("Use NDVI peak test", False, key="pp_un", help="Pixel must also reach an NDVI peak of 0.55 or more at the right time after the radar trough. Neutral if fewer than 3 clear scenes. Off by default.")
+            use_lswi = st.checkbox("Use LSWI flood test", False, key="pp_ul", help="Early window must also show LSWI + 0.05 ≥ NDVI (wet surface). Neutral if no clear early scene. Off by default.")
+            
+        PP.update(scale=10, ks=ks, ke=ke, rs=rs, re=re_, years=int(yrs), end_year=int(eyr), paddy_pct=40, weak_pct=20, workers=6, elig_pct=int(elig),
+                  cs_min=0.6, use_ndvi=bool(use_ndvi), ndvi_min=0.55, use_lswi=bool(use_lswi), s2_info=False)
 if gdf_all is not None:
     Qlive = dict(c_id=c_id, c_fm=c_fm, c_sw=c_sw, c_tr=c_tr, c_pp=c_pp, c_a1=c_a1, c_a2=c_a2, orbit=orbit, buffer_m=buffer_m, det=det, w0=w0, w1=w1, delta=delta, tol=tol,
                  rain_mod=rain_mod, rain_thr=rain_thr, cl_mode=cl_mode, cl_col=cl_col if cl_mode == "By column" else None, cl_micro=bool(cl_micro) and cl_mode == "Auto",
@@ -1705,6 +1689,7 @@ if gdf_all is not None:
 
 if cur and cur["status"] == "done" and st.session_state.get("adopted") != cur["id"]:
     st.session_state["pipe"] = cur["result"]; st.session_state["adopted"] = cur["id"]; st.session_state["pipe_name"] = ""; st.session_state.pop("sel", None)
+    cur["result"] = None; _trim()                                        # the session owns the result now: release the shared-store reference
 if cur:
     if cur["status"] == "running": job_bar(cur["id"])
     elif cur["status"] == "error" and st.session_state.get("job_seen") != cur["id"]:
@@ -1715,6 +1700,7 @@ if cur:
 pj = STORE["jobs"].get(st.session_state.get("pjob"))
 if pj and pj["status"] == "done" and st.session_state.get("pjob_adopted") != pj["id"]:
     _r = pj["result"]; st.session_state.setdefault("BS", {})[_r.get("season", "Kharif")] = _r; st.session_state["pjob_adopted"] = pj["id"]
+    pj["result"] = None; _trim()
 if pj:
     if pj["status"] == "running": job_bar(pj["id"])
     elif pj["status"] == "error" and st.session_state.get("pjob_seen") != pj["id"]: st.error(f"Paddy check stopped: {safe(pj['err'])}"); st.session_state["pjob_seen"] = pj["id"]
@@ -1753,12 +1739,12 @@ with st.container(key="nav"):
 st.write("")
 
 page = st.session_state["page"]
-_wipe = [st.empty() for _ in range(100 if (ws == "saved" or page == "Paddy") else 60)]
+_wipe = st.empty()                                                       # one placeholder (was 60-100): each rerun now sends a handful of elements, not hundreds
 if ws == "saved":
-    with _wipe[0].container(), st.container(key="savedws"): saved_workspace()
+    with _wipe.container(), st.container(key="savedws"): saved_workspace()
     st.stop()
 if page == "Paddy":
-    with _wipe[0].container(): paddy_page(gdf_all, Qlive, PP)
+    with _wipe.container(): paddy_page(gdf_all, Qlive, PP)
     st.stop()
 if not HAS and gdf_all is None:
     st.info("This saved analysis has no AWD results. Open the Paddy Identification tab." if HAS_P else "Upload your plots in the side panel to begin.")
@@ -1806,15 +1792,15 @@ if page == "Spatial Audit":
             st.dataframe(cl_info.head(300), use_container_width=True, height=300)
             if (cl_info.Max_date_spread_days > tol).any(): st.warning("Some clusters have members whose dates differ by more than the match tolerance; the cluster uses the median date.")
             _cl = gdf[gdf.n_members > 1]; d1, d2 = st.columns(2)
-            d1.download_button("⬇ CSV", cl_info.to_csv(index=False), "DREAM_clusters.csv", "text/csv", use_container_width=True, key="dl_cl_csv")
-            d2.download_button("⬇ GeoJSON", gj_bytes(_cl[["pid", "members", "n_members", "area_ha", "core_m2", "date_spread", "geometry"]]), "DREAM_clusters.geojson", "application/geo+json", use_container_width=True, key="dl_cl_gj")
+            dl_btn(d1, "⬇ CSV", lambda: cl_info.to_csv(index=False).encode(), "DREAM_clusters.csv", "text/csv", "dl_cl_csv")
+            dl_btn(d2, "⬇ GeoJSON", lambda: gj_bytes(_cl[["pid", "members", "n_members", "area_ha", "core_m2", "date_spread", "geometry"]]), "DREAM_clusters.geojson", "application/geo+json", "dl_cl_gj")
     if len(_rej):
         with rj_slot.popover(f"⚠ {len(_rej)} rejected", use_container_width=True):
             st.caption(f"No core pixel after the −{buffer_m} m buffer and no neighbour to cluster with:")
             st.text(", ".join(_rej.pid.head(60)) + (f" … +{len(_rej) - 60} more" if len(_rej) > 60 else ""))
             _rj = _rej.drop(columns=[c for c in ("lon_c", "lat_c") if c in _rej.columns]); d1, d2 = st.columns(2)
-            d1.download_button("⬇ CSV", pd.DataFrame(_rj.drop(columns="geometry")).to_csv(index=False), "DREAM_rejected_plots.csv", "text/csv", use_container_width=True, key="dl_rj_csv")
-            d2.download_button("⬇ GeoJSON", gj_bytes(_rj), "DREAM_rejected_plots.geojson", "application/geo+json", use_container_width=True, key="dl_rj_gj")
+            dl_btn(d1, "⬇ CSV", lambda: pd.DataFrame(_rj.drop(columns="geometry")).to_csv(index=False).encode(), "DREAM_rejected_plots.csv", "text/csv", "dl_rj_csv")
+            dl_btn(d2, "⬇ GeoJSON", lambda: gj_bytes(_rj), "DREAM_rejected_plots.geojson", "application/geo+json", "dl_rj_gj")
 r = rep[rep.Plot_ID == sel].iloc[0]; g = gdf[gdf.pid == sel].iloc[0]; R = res[sel]; ts = R["ts"]
 
 # ============================================================ KPIs / CHART HELPERS
@@ -1943,7 +1929,7 @@ def method_panel():
     params = dict(buffer_m=buffer_m, orbit=orbit, detection_band=det, dB_wet_window_days=[w0, w1], delta_dB=delta, tolerance_days=tol, days_to_heading=heading, anchor=anchor_mode,
                   cluster_mode=cl_mode, uncertainty_pct=unc, flowering_lock=lock_on, monitoring_days=cycle, moderate_rain_mm=rain_mod, heavy_rain_mm=rain_thr, ef=ef,
                   scaling_factor=sf, gwp=gwp, window=[str(w_start), str(w_end)], plots_audited=len(rep))
-    st.download_button("⬇ Methodology parameters (JSON)", json.dumps(params, indent=2), "DREAM_parameters.json")
+    dl_btn(st, "⬇ Methodology parameters (JSON)", lambda: json.dumps(params, indent=2).encode(), "DREAM_parameters.json", "application/json", "dl_params")
 
 # ============================================================ PAGES
 _slots = {p: st.empty() for p in ("Spatial Audit", "Export", "Multispectral Analysis", "Ground truth", "Satellite Path")}
@@ -2012,15 +1998,10 @@ with _slots[page].container():
         st.caption("Estimate = EF × window days × core ha × (1 − scaling factor), VALID plots only. Replace factors with your approved methodology values.")
         st.dataframe(rep.head(500), use_container_width=True)
         if len(rep) > 500: st.caption(f"Table shows the first 500 of {len(rep):,} rows. The exports below contain every row.")
-        st.markdown("##### ⬇ Export audit results"); X = PIPE.get("exp")
-        if X is None:
-            if st.button("⚙ Prepare KML / GeoJSON / Shapefile exports", key="prep_exp", help="Built on demand so the analysis itself finishes faster. CSV is always ready."):
-                with st.spinner("Building exports…"): PIPE["exp"] = make_exports(gdf, rep)
-                st.rerun()
-            X = {"csv": rep.to_csv(index=False).encode(), "kml": None, "geojson": None, "shp": None}
+        st.markdown("##### ⬇ Export audit results · one click, built when you click")
         for col, (lab, k, fn, mime) in zip(st.columns(4), [("CSV", "csv", "DREAM_audit.csv", "text/csv"), ("KML", "kml", "DREAM_audit.kml", "application/vnd.google-earth.kml+xml"),
                                                             ("GeoJSON", "geojson", "DREAM_audit.geojson", "application/geo+json"), ("Shapefile (zip)", "shp", "DREAM_audit_shp.zip", "application/zip")]):
-            col.download_button(f"⬇ {lab}", X[k] or b"", fn, mime, use_container_width=True, disabled=X[k] is None, key=f"dl_{k}")
+            dl_btn(col, f"⬇ {lab}", lambda k=k: rep.to_csv(index=False).encode() if k == "csv" else geo_bytes(audit_gdf(gdf, rep), k, "awd_audit"), fn, mime, f"dl_{k}")
 
     elif page == "Multispectral Analysis":
         INFO = {"NDVI": ("Greenness / crop vigour. The peak is roughly the heading stage.", "#16A34A"), "NDMI": ("Canopy moisture (NIR vs SWIR). Falls when the crop or soil dries.", "#0FB5A6"),
@@ -2060,7 +2041,7 @@ with _slots[page].container():
                     st.markdown("\n".join(f"- **{k}**: {v[0]}" for k, v in INFO.items()))
                     st.caption("Sentinel-2 is optical, so cloudy monsoon dates are removed (SCL mask) and gaps are normal. Use it to support the radar result, not to replace it.")
                 st.dataframe(d2[["date"] + use + ["clear", "cloud"]].round(3), use_container_width=True)
-                st.download_button("⬇ Sentinel-2 indices CSV", d2.to_csv(index=False), f"DREAM_S2_{sel}.csv")
+                dl_btn(st, "⬇ Sentinel-2 indices CSV", lambda: d2.to_csv(index=False).encode(), f"DREAM_S2_{sel}.csv", "text/csv", "dl_s2")
 
     elif page == "Ground truth":
         st.markdown("#### 🧪 Ground-truth accuracy check (DREAM 13.4)")
