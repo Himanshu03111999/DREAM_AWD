@@ -32,7 +32,7 @@ def _trim():
 
 st.set_page_config(page_title="AWD dMRV Platform", page_icon="🌾", layout="wide", initial_sidebar_state="collapsed")
 HF_REPO, HF_FOLDER, DISPLAY_TZ = "himanshuguptta/geotiff-hub", "dmrv_analysis", "Asia/Kolkata"
-GEE_PROJECT = os.getenv("EE_PROJECT", "aerobic-polygon-442411-c3")
+GEE_PROJECT = os.getenv("EE_PROJECT", "virtual-strata-442411-p6")
 MAIN_ACCOUNT  = ("kosher", "Himanshugis")     # full access
 QUICK_ACCOUNT = ("client", "Client@123")       # client: saved analyses only
 AHEAD, TOPN = 20, 10
@@ -238,6 +238,9 @@ header[data-testid=stHeader]{background:transparent;height:0;}
 [data-testid=stSidebar] button[kind=primary],[data-testid=stSidebar] button[kind=primaryFormSubmit]{background:linear-gradient(90deg,#1D5FD1,#0FB5A6) !important;border:none !important;color:#fff !important;font-weight:700;border-radius:10px;}
 [data-testid=stSidebar] button[kind=secondary]{background:rgba(255,255,255,.08) !important;border:1px solid rgba(255,255,255,.28) !important;color:#fff !important;border-radius:10px;}
 [data-testid=stSidebar] button p{color:#fff !important;}
+[data-testid=stSidebar] [data-testid=stAlert],[data-testid=stSidebar] [data-testid=stAlertContainer]{background:rgba(180,35,24,.92) !important;border:1px solid #FCA5A5 !important;border-radius:10px;}
+[data-testid=stSidebar] [data-testid=stAlert] *,[data-testid=stSidebar] [data-testid=stAlertContainer] *{color:#fff !important;fill:#fff !important;}
+[data-testid=stSidebar] [data-testid=stAlert] p{font-size:.78rem;font-weight:600;}
 [data-testid=stSidebar] [data-testid=stTooltipIcon] *,[data-testid=stSidebar] [data-testid=stWidgetLabel] svg{color:#fff !important;fill:#fff !important;}
 [data-testid=stSidebar] [data-testid=stFileUploaderDropzone]{background:rgba(255,255,255,.08);border:1px dashed rgba(255,255,255,.4);border-radius:12px;}
 [data-testid=stSidebar] [data-testid=stFileUploader] *{color:#fff !important;} [data-testid=stSidebar] [data-testid=stFileUploader] svg{fill:#fff !important;}
