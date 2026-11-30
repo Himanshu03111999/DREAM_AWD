@@ -295,9 +295,12 @@ function hook(){try{const c=window.parent.document.querySelector('.chip.login');
 hook();setInterval(hook,800);
 let stopCollapse=false,tries=0;
 try{window.parent.document.addEventListener('pointerdown',()=>{stopCollapse=true;},{once:true,capture:true});}catch(e){}
-const iv=setInterval(()=>{try{const d=window.parent.document,sb=d.querySelector('[data-testid="stSidebar"]'),c=d.querySelector('[data-testid="stSidebarCollapseButton"] button');
-if(!stopCollapse&&sb&&c&&sb.getAttribute('aria-expanded')==='true'){c.click();stopCollapse=true;}}catch(e){}
-if(stopCollapse||++tries>20)clearInterval(iv);},250);
+const t0=Date.now();
+const iv=setInterval(()=>{try{
+const c=window.parent.document.querySelector('[data-testid="stSidebarCollapseButton"] button');
+if(!stopCollapse&&c){c.click();stopCollapse=true;}
+}catch(e){}
+if(stopCollapse||Date.now()-t0>15000)clearInterval(iv);},200);
 function fit(){try{window.frameElement.style.height=(document.querySelector('.w').getBoundingClientRect().height+6)+'px';}catch(e){}}
 window.addEventListener('load',fit);window.addEventListener('resize',fit);fit();setTimeout(fit,300);setTimeout(fit,1200);try{new ResizeObserver(fit).observe(document.querySelector('.w'))}catch(e){}
 </script>"""
@@ -1586,6 +1589,7 @@ with st.sidebar:
   if not client:
     st.markdown('<div class="sb-brand">🌾 DREAM <span>dMRV</span></div><div class="sb-h">Access</div>', unsafe_allow_html=True)
     if authed: st.markdown('<div class="lg-card"><div class="lg-ic ok">✓</div><div><b>Signed in</b><span>Upload your plots below</span></div></div>', unsafe_allow_html=True)
+    
     else:
         qk = st.session_state.get("qmode", False)
         st.markdown(f'<div class="lg-card"><div class="lg-ic">🔐</div><div><b>{"Client access" if qk else "Unlock Studio"}</b><span>{"Sign in to open the saved analyses" if qk else "Verify your contributor credentials first"}</span></div></div>', unsafe_allow_html=True)
@@ -1603,7 +1607,7 @@ with st.sidebar:
     if not authed: st.caption("🔒 Locked until you sign in")
     with st.expander("📋 Paste table instead"): paste = st.text_area("Tab-separated, with a wkt_geom column", height=90, key="paste", disabled=not authed)
     if authed: st.markdown('<div class="sb-h">Project</div>', unsafe_allow_html=True); project = st.text_input("Project", project)
-
+st.caption(f"Streamlit {st.__version__}")
 # ============================================================ HEADER
 logo_html = "🌾"
 right_html = ('<span class="chip"><i class="dot on"></i>Client view</span><a class="chip ok" href="?logout=1" target="_self">⏻ Logout</a>' if client else
