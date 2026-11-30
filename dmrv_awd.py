@@ -326,24 +326,36 @@ def hf_token():
     except Exception: t = None
     return t or os.getenv("HF_TOKEN")
 
-@st.cache_resource
+_LOGO, _LOGO_FAIL = [], [0.0]
 def get_logo():
+    if _LOGO: return _LOGO[0]
+    if time.time() - _LOGO_FAIL[0] < 300: return None            # do not retry on every rerun
+    why = ""
     try:
         from PIL import Image, ImageChops
         names = ("logo.png", "logo.jpg", "logo.jpeg")
         dirs = [os.path.dirname(os.path.abspath(__file__)), os.getcwd()]
-        p = next((os.path.join(d, n) for d in dirs for n in names if os.path.exists(os.path.join(d, n))), None)
+        p = next((os.path.join(d, f) for d in dirs if os.path.isdir(d) for f in os.listdir(d) if f.lower() in names), None)
         if p is None:
-            from huggingface_hub import hf_hub_download
-            for n in names[:2]:
-                try: p = hf_hub_download(HF_REPO, n, repo_type="dataset", token=hf_token()); break
-                except Exception: pass
+            from huggingface_hub import hf_hub_download, HfApi
+            tok = hf_token()
+            for t in ([tok, None] if tok else [None]):                # try with the token, then without
+                try:
+                    files = HfApi(token=t).list_repo_files(HF_REPO, repo_type="dataset")
+                    name = next((f for f in files if os.path.basename(f).lower() in names), None)   # finds it in any folder
+                    if not name: why = "no logo.png/jpg in the HF repo"; continue
+                    p = hf_hub_download(HF_REPO, name, repo_type="dataset", token=t); break
+                except Exception as e: why = f"{type(e).__name__}: {str(e)[:150]}"
+        if p is None: raise RuntimeError(why or "logo file not found")
         im = Image.open(p).convert("RGB")
         bb = ImageChops.difference(im, Image.new("RGB", im.size, (255, 255, 255))).convert("L").point(lambda v: 255 if v > 25 else 0).getbbox()
         im = im.crop(bb) if bb else im
         im.thumbnail((600, 200)); buf = io.BytesIO(); im.save(buf, "PNG")
-        return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
-    except Exception: return None
+        _LOGO.append("data:image/png;base64," + base64.b64encode(buf.getvalue()).decode())
+        return _LOGO[0]
+    except Exception as e:
+        _LOGO_FAIL[0] = time.time(); print("logo failed:", e, flush=True)
+        return None
 
 @st.cache_resource
 def job_store(): return {"jobs": {}, "cache": {}}
@@ -1608,7 +1620,8 @@ with st.sidebar:
     with st.expander("📋 Paste table instead"): paste = st.text_area("Tab-separated, with a wkt_geom column", height=90, key="paste", disabled=not authed)
     if authed: st.markdown('<div class="sb-h">Project</div>', unsafe_allow_html=True); project = st.text_input("Project", project)
 # ============================================================ HEADER
-logo_html = "🌾"
+logo = get_logo()
+logo_html = f'<img src="{logo}">' if logo else "🌾"
 right_html = ('<span class="chip"><i class="dot on"></i>Client view</span><a class="chip ok" href="?logout=1" target="_self">⏻ Logout</a>' if client else
               (f'<span class="chip"><i class="dot on"></i>Active</span><span class="chip">Project: {project}</span><a class="chip ok" href="?logout=1" target="_self">⏻ Logout</a>') if authed
               else '<span class="chip"><i class="dot off"></i>Inactive</span><span class="chip ok login">🔐 Login / Sign in</span>')
