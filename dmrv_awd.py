@@ -1607,7 +1607,6 @@ with st.sidebar:
     if not authed: st.caption("🔒 Locked until you sign in")
     with st.expander("📋 Paste table instead"): paste = st.text_area("Tab-separated, with a wkt_geom column", height=90, key="paste", disabled=not authed)
     if authed: st.markdown('<div class="sb-h">Project</div>', unsafe_allow_html=True); project = st.text_input("Project", project)
-st.caption(f"Streamlit {st.__version__}")
 # ============================================================ HEADER
 logo_html = "🌾"
 right_html = ('<span class="chip"><i class="dot on"></i>Client view</span><a class="chip ok" href="?logout=1" target="_self">⏻ Logout</a>' if client else
