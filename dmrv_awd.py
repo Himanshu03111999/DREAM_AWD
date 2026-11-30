@@ -24,7 +24,7 @@ class _Row(dict):
 
 st.set_page_config(page_title="AWD dMRV Platform", page_icon="🌾", layout="wide", initial_sidebar_state="collapsed")
 HF_REPO, HF_FOLDER, DISPLAY_TZ = "himanshuguptta/geotiff-hub", "dmrv_analysis", "Asia/Kolkata"
-GEE_PROJECT = os.getenv("EE_PROJECT", "aerobic-polygon-442411-c3")
+GEE_PROJECT = os.getenv("EE_PROJECT", "virtual-strata-442411-p6")
 MAIN_ACCOUNT  = ("kosher", "Himanshugis")     # full access
 QUICK_ACCOUNT = ("client", "Client@123")       # client: saved analyses only
 AHEAD, TOPN = 20, 10
@@ -290,10 +290,14 @@ html,body{overflow:hidden}.w{max-width:1400px;margin:auto;padding:2px 2px 4px}p{
 <div class="pil"><div class="ic" style="background:#B7791F">🌾</div><h3>Paddy identification</h3><p>Pixel test for flood, growth and harvest over 2–5 Kharif / Rabi years gives an eligibility verdict.</p></div></div>
 <div class="cta" onclick="openPanel()"><h3>⬅ Ready when you are</h3><p>Open the side panel, sign in, upload your plots, set the parameters and press ▶ Run analysis, or ▶ Run paddy check for the baseline. Clients: use ⚡ Quick Demo Sign-In with your access code to open saved analyses.</p><button onclick="openPanel();event.stopPropagation()">Open side panel</button></div></div>
 <script>
-function openPanel(){try{const d=window.parent.document;const b=d.querySelector('[data-testid="stExpandSidebarButton"]')||d.querySelector('[data-testid="stSidebarCollapsedControl"] button')||d.querySelector('[data-testid="collapsedControl"] button');if(b)b.click();}catch(e){}}
+function openPanel(){stopCollapse=true;try{const d=window.parent.document;const b=d.querySelector('[data-testid="stExpandSidebarButton"]')||d.querySelector('[data-testid="stSidebarCollapsedControl"] button')||d.querySelector('[data-testid="collapsedControl"] button');if(b)b.click();}catch(e){}}
 function hook(){try{const c=window.parent.document.querySelector('.chip.login');if(c&&!c.dataset.h){c.dataset.h=1;c.onclick=openPanel;}}catch(e){}}
 hook();setInterval(hook,800);
-setTimeout(()=>{try{const d=window.parent.document,sb=d.querySelector('[data-testid="stSidebar"]');if(sb&&sb.getAttribute('aria-expanded')==='true'){const c=d.querySelector('[data-testid="stSidebarCollapseButton"] button');if(c)c.click();}}catch(e){}},350);
+let stopCollapse=false,tries=0;
+try{window.parent.document.addEventListener('pointerdown',()=>{stopCollapse=true;},{once:true,capture:true});}catch(e){}
+const iv=setInterval(()=>{try{const d=window.parent.document,sb=d.querySelector('[data-testid="stSidebar"]'),c=d.querySelector('[data-testid="stSidebarCollapseButton"] button');
+if(!stopCollapse&&sb&&c&&sb.getAttribute('aria-expanded')==='true'){c.click();stopCollapse=true;}}catch(e){}
+if(stopCollapse||++tries>20)clearInterval(iv);},250);
 function fit(){try{window.frameElement.style.height=(document.querySelector('.w').getBoundingClientRect().height+6)+'px';}catch(e){}}
 window.addEventListener('load',fit);window.addEventListener('resize',fit);fit();setTimeout(fit,300);setTimeout(fit,1200);try{new ResizeObserver(fit).observe(document.querySelector('.w'))}catch(e){}
 </script>"""
@@ -341,7 +345,6 @@ def get_logo():
 @st.cache_resource
 def job_store(): return {"jobs": {}, "cache": {}}
 STORE = job_store()
-gee_ok, gee_err = init_gee(); logo = get_logo()
 
 def safe(e):
     m = str(e); print(m, flush=True)
@@ -1601,16 +1604,16 @@ with st.sidebar:
     with st.expander("📋 Paste table instead"): paste = st.text_area("Tab-separated, with a wkt_geom column", height=90, key="paste", disabled=not authed)
     if authed: st.markdown('<div class="sb-h">Project</div>', unsafe_allow_html=True); project = st.text_input("Project", project)
 
-if not gee_ok: print(gee_err, flush=True); st.error("The data service is unavailable right now. Please contact the administrator."); st.stop()
-
 # ============================================================ HEADER
-logo_html = f'<img src="{logo}">' if logo else "🌾"
+logo_html = "🌾"
 right_html = ('<span class="chip"><i class="dot on"></i>Client view</span><a class="chip ok" href="?logout=1" target="_self">⏻ Logout</a>' if client else
               (f'<span class="chip"><i class="dot on"></i>Active</span><span class="chip">Project: {project}</span><a class="chip ok" href="?logout=1" target="_self">⏻ Logout</a>') if authed
               else '<span class="chip"><i class="dot off"></i>Inactive</span><span class="chip ok login">🔐 Login / Sign in</span>')
 st.markdown('<div class="hero"><div class="strip"><span>DREAM · Digital Rice Emission Avoidance Methodology</span><span>Sentinel-1 GRD · Sentinel-2 · CHIRPS V3</span></div>'
             f'<div class="body">{logo_html}<div><h2>AWD dMRV Platform</h2><small>Farmer records vs Sentinel-1 · buffer gate · dB_wet · flowering lock · paddy baseline</small></div><div class="sp"></div>{right_html}</div></div>', unsafe_allow_html=True)
 if not authed: components.html(LANDING, height=620, scrolling=False); st.stop()
+gee_ok, gee_err = init_gee()
+if not gee_ok: print(gee_err, flush=True); st.error("The data service is unavailable right now. Please contact the administrator."); st.stop()
 
 # ============================================================ FILE (parsed once per upload) + SIDEBAR 2 (parameters)
 if not client and upl is None and not paste.strip() and st.session_state.get("g_sig") is not None:
